@@ -1,0 +1,242 @@
+#!/usr/bin/env node
+"use strict";
+
+const no_exceptions = process.argv.includes("--no-exceptions");
+
+function permission_mode(text, directory = false) {
+  if (text === undefined) return "";
+  const parts = text.split(",");
+  while (parts.length < 3) parts.push("");
+  return parts.map(part => {
+    const read = part.includes("r");
+    return 4 * read + 2 * part.includes("w") + Number(part.includes("x") || directory && read);
+  }).join("");
+}
+
+function shell_quote(text) {
+  return "'" + text.replaceAll("'", "'\"'\"'") + "'";
+}
+
+function rule_parts(rule, parent) {
+  const selectors = (Array.isArray(rule[0]) ? rule[0] : [rule[0]]).map(selector =>
+    !parent || selector.startsWith("/") ? selector :
+      parent + (parent.endsWith("/") ? "" : "/") + selector
+  );
+  const declaration = Array.isArray(rule[1]) ? undefined : rule[1];
+  return [selectors, declaration, rule.slice(declaration ? 2 : 1)];
+}
+
+function scope(selector, recursive) {
+  return recursive ? selector.replace(/\/+$/, "") + "/**" : selector;
+}
+
+function collect_exceptions(rule, parent) {
+  const [selectors, declaration, children] = rule_parts(rule, parent);
+  return selectors.flatMap(selector => [
+    ...(declaration?.exception ? [[scope(selector, declaration.recursive), declaration.exception]] : []),
+    ...children.flatMap(child => collect_exceptions(child, selector))
+  ]);
+}
+
+function exception_list(exceptions, property) {
+  const permissions = property.endsWith("_permissions");
+  return exceptions.map(([selector, exception]) => {
+    const mask = exception === true ? (permissions ? 511 : 1) : permissions
+      ? parseInt(permission_mode(exception[property] ?? exception.permissions), 8) || 0
+      : Number(Boolean(exception[property]));
+    return mask ? `${mask}:${selector}` : "";
+  }).filter(Boolean).join(" ");
+}
+
+let needs_worker = false;
+
+function emit_rule(lines, selector, declaration, exceptions) {
+  const components = selector.split("/");
+  const star = components.indexOf("**");
+  const traverse = star >= 0 || Boolean(declaration.recursive);
+  const root = star < 0 ? selector : components.slice(0, star).join("/") ||
+    (selector.startsWith("/") ? "/" : ".");
+  const selection = star < 0 ? "" : scope(selector, declaration.recursive);
+
+  function emit(type, command, value, excluded) {
+    if (!value) return;
+    needs_worker ||= Boolean(selection || excluded);
+    lines.push(`apply ${traverse} ${type} ${command} ${[value, selection, excluded].map(shell_quote).join(" ")} ${root}`);
+  }
+
+  const { owner, group } = declaration;
+  const owner_exceptions = exception_list(exceptions, "owner");
+  const group_exceptions = exception_list(exceptions, "group");
+  if (owner && group && owner_exceptions === group_exceptions) {
+    emit("all", "chown", `${owner}:${group}`, owner_exceptions);
+  } else {
+    if (owner) emit("all", "chown", owner, owner_exceptions);
+    if (group) emit("all", "chown", `:${group}`, group_exceptions);
+  }
+  emit("file", "chmod", permission_mode(declaration.file_permissions ?? declaration.permissions),
+    exception_list(exceptions, "file_permissions"));
+  emit("directory", "chmod", permission_mode(declaration.directory_permissions ?? declaration.permissions, true),
+    exception_list(exceptions, "directory_permissions"));
+}
+
+function emit_rule_tree(lines, rule, parent = "") {
+  const [selectors, declaration, children] = rule_parts(rule, parent);
+  if (declaration) {
+    for (const selector of selectors) {
+      const exceptions = no_exceptions ? [] : children.flatMap(child => collect_exceptions(child, selector));
+      emit_rule(lines, selector, declaration, exceptions);
+    }
+  }
+  for (const child of children) {
+    for (const selector of selectors) emit_rule_tree(lines, child, selector);
+  }
+}
+
+// The worker runs once per find batch. Actual pathnames remain positional arguments.
+// Exception entries are whitespace-separated mask:selector pairs; only selectors
+// (which must be shell words without whitespace) are serialized, never filenames.
+const worker = `set -f
+cwd=$(pwd -P)
+cwd=\${cwd%/}
+
+match_components() {
+  case $1 in /*|./*) match_components "\${1#*/}" "$2"; return;; esac
+  case $2 in /*|./*) match_components "$1" "\${2#*/}"; return;; esac
+  case $1 in
+    "") test -z "$2";;
+    "**/"*)
+      match_components "\${1#*/}" "$2" ||
+        { test -n "$2" && match_components "$1" "\${2#*/}"; };;
+    *)
+      test -n "$2" || return 1
+      case \${2%%/*} in
+        .*) case \${1%%/*} in .*) ;; *) return 1;; esac;;
+      esac
+      case \${2%%/*} in
+        \${1%%/*}) match_components "\${1#*/}" "\${2#*/}";;
+        *) return 1;;
+      esac;;
+  esac
+}
+
+matches() {
+  case $1 in
+    /*) case $2 in /*) ;; *) set -- "$1" "$cwd/$2";; esac;;
+    *)
+      case $2 in
+        /*)
+          case $2 in
+            "$cwd") set -- "$1" "";;
+            "$cwd"/*) set -- "$1" "\${2#"$cwd"/}";;
+            *) return 1;;
+          esac;;
+      esac;;
+  esac
+  match_components "$1/" "$2/"
+}
+
+path_mask() {
+  mask=0
+  if test -n "$selection" && ! matches "$selection" "$1"; then
+    mask=$all
+    return 0
+  fi
+  for entry in $exceptions; do
+    if matches "\${entry#*:}" "$1"; then
+      mask=$((mask | \${entry%%:*}))
+      test "$mask" -ne "$all" || return 0
+    fi
+  done
+  return 0
+}
+
+masked_mode() {
+  mode=$((0$1))
+  preserve=$2
+  bit=256
+  result=u-s,g-s,o-t
+  for who in u g o; do
+    plus= minus=
+    for permission in r w x; do
+      if test "$((preserve & bit))" -eq 0; then
+        if test "$((mode & bit))" -ne 0; then
+          plus=$plus$permission
+        else
+          minus=$minus$permission
+        fi
+      fi
+      bit=$((bit >> 1))
+    done
+    test -z "$plus" || result=$result,$who+$plus
+    test -z "$minus" || result=$result,$who-$minus
+  done
+  printf "%s\\n" "$result"
+}
+
+apply_mask() {
+  wanted=$1
+  shift
+  for path do
+    shift
+    path_mask "$path"
+    if test "$mask" -eq "$wanted"; then set -- "$@" "$path"; fi
+  done
+  test "$#" -gt 0 || return 0
+  if test "$wanted" -eq 0; then
+    "$command" "$value" "$@"
+  else
+    chmod "$(masked_mode "$value" "$wanted")" "$@"
+  fi
+}
+
+command=$1 value=$2 selection=$3 exceptions=$4
+shift 4
+case $command in chmod) all=511;; *) all=1;; esac
+masks=
+for path do
+  path_mask "$path"
+  if test "$mask" -ne "$all"; then
+    case " $masks " in *" $mask "*) ;; *) masks="$masks $mask";; esac
+  fi
+done
+for group in $masks; do apply_mask "$group" "$@"; done`;
+
+const apply = `apply() {
+  traverse=$1 type=$2 command=$3 value=$4 selection=$5 exceptions=$6
+  shift 6
+  for path do
+    case $path in /*|./*|../*) ;; *) path=./$path;; esac
+    test -e "$path" || continue
+    if test "$traverse" = true; then
+      case $type in
+        directory) set -- -type d;;
+        file) set -- ! -type d ! -type l;;
+        all) set -- ! -type l;;
+      esac
+      if test -n "$selection$exceptions"; then
+        find "$path" -xdev "$@" -exec sh -ec "$worker" sh "$command" "$value" "$selection" "$exceptions" {} +
+      else
+        find "$path" -xdev "$@" -exec "$command" "$value" {} +
+      fi
+    else
+      case $type in
+        directory) test -d "$path" || continue;;
+        file) test ! -d "$path" || continue;;
+      esac
+      if test -n "$exceptions"; then
+        sh -ec "$worker" sh "$command" "$value" "" "$exceptions" "$path"
+      else
+        "$command" "$value" "$path"
+      fi
+    fi
+  done
+}`;
+
+const calls = [];
+for (const rule of JSON.parse("[\n" + require("node:fs").readFileSync(0, "utf8") + "\n]")) {
+  emit_rule_tree(calls, rule);
+}
+const lines = ["#!/bin/sh", "set -e", ""];
+if (needs_worker) lines.push(`worker=${shell_quote(worker)}`, "");
+lines.push(apply, "", ...calls);
+process.stdout.write(lines.join("\n") + "\n");

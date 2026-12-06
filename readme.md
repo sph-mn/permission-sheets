@@ -1,253 +1,107 @@
-# permission-sheet-to-shell
+# permission-sheet
 
-Compile access control sheets to POSIX shell scripts.
-
-The program reads JSON-formatted permission sheets from standard input and writes a shell script to standard output. The generated script applies ownership and permission policies using standard system tools.
+Compile JSON permission sheets to shell scripts that apply ownership and permission policies.
 
 ## Usage
 
-```
-cat sheets/* | permission-sheet-to-shell > ensure-permissions
+```sh
+cat sheets/* | permission-sheet > ensure-permissions
 chmod +x ensure-permissions
 ./ensure-permissions
 ```
 
-Input is read from standard input. Output is written to standard output. No command-line options are required.
+To compile a reset script that disregards exceptions:
 
-## Input format
-
-Input is interpreted as the contents of an implicit JSON array:
-
-```
-[ <stdin contents> ]
+```sh
+cat sheets/* | permission-sheet --no-exceptions > reset-permissions
 ```
 
-This allows multiple comma-separated rule fragments to be concatenated via standard input.
+The compiler reads standard input and writes standard output. Input is interpreted as the contents of an implicit JSON array. Separate top-level rules with commas, including across concatenated input files.
 
-Each top-level element must be a rule.
+## Rules
 
-## Rule structure
-
-A rule is an array:
-
-```
-[ selector, declaration?, nested_rule... ]
+```text
+[selector, declaration?, nested_rule...]
 ```
 
-- selector: string or array of strings
-- declaration: optional object
-- nested_rule: zero or more rules
+A selector is a string or an array of strings. Nested relative selectors extend the parent selector. Absolute selectors replace the parent selector. Nested rules do not inherit declaration properties. Declarations execute in input order, with an enclosing declaration preceding its nested declarations.
 
-The declaration may be omitted when a rule only groups nested rules.
+### Selectors
 
-## Selectors
+Ordinary selectors are POSIX shell pathname patterns. They are expanded when the generated script runs.
 
-Selectors define paths and may contain shell glob patterns.
+A complete `**` path component matches zero or more path components. The generated script uses `find` to discover matching paths, starting from the prefix before the first `**`. Ordinary wildcard components match within one path component.
 
-### Forms
-
-Absolute path:
-
-```
-"/a/b"
-```
-
-Relative path:
-
-```
-"c"
-```
-
-Glob:
-
-```
-"d/*"
-```
-
-Selector list:
-
-```
-["e", "f/*"]
-```
-
-### Composition
-
-Nested relative selectors are joined with their parent:
-
-```
+```json
 [
-  "/a",
-  {},
-  ["b", {}]
+  "/home/nonroot/**/exe/*",
+  { "file_permissions": "rwx" }
 ]
 ```
 
-Produces:
+This selects immediate non-hidden children of directories named `exe`, at any depth. The recursive search includes hidden directories but does not follow symbolic links or descend across filesystem boundaries.
 
-```
-/a/b
-```
-
-Absolute selectors override the parent context:
-
-```
-[
-  "/a",
-  {},
-  ["/x", {}]
-]
-```
-
-Produces:
-
-```
-/x
-```
-
-Selector lists are expanded independently. Nested rules are evaluated for each resulting parent selector.
-
-Selectors are inserted directly into shell loops. Globs are expanded when the generated script runs. Selectors must therefore be valid shell words; paths containing whitespace or shell metacharacters other than intended glob syntax are not safely handled.
+Selectors must be shell words without whitespace, shell substitutions, or shell quoting. Glob patterns are supported. For recursive selectors and exception scopes, use lexical paths without `..` components or trailing slashes (except `/`). The caller is responsible for conforming to this contract. The compiler does not validate selector syntax.
 
 ## Declarations
 
-Declarations are objects describing access control properties.
+All properties are optional:
 
-### Keys
+- `owner`: owning user.
+- `group`: owning group.
+- `permissions`: default permission mode for files and directories.
+- `file_permissions`: mode for non-directories, overriding `permissions`.
+- `directory_permissions`: mode for directories, overriding `permissions`.
+- `recursive`: apply the declaration to the selected paths and their descendants.
+- `exception`: exception to structurally enclosing declarations.
 
-- owner: string specifying the owning user
-- group: string specifying the owning group
-- permissions: string specifying file and directory permissions
-- file_permissions: string overriding permissions for non-directories
-- directory_permissions: string overriding permissions for directories
-- recursive: boolean enabling recursive application
+Permissions consist of three comma-separated parts for owner, group, and other. The letters `r`, `w`, and `x` designate read, write, and execute. Missing parts are empty. Directory read permission implies execute when assigning modes.
 
-All properties are optional.
+If a declaration omits an ownership or permission property, that property is not assigned. Recursive operations use `find -xdev` and exclude symbolic links. Ordinary non-recursive operations retain the original shell glob and system utility behavior, including the treatment of symbolic links by those utilities.
 
-The owner and group may be specified independently. If both are absent, ownership is unchanged.
+## Exceptions
 
-The permissions property provides default modes for files and directories. The file_permissions and directory_permissions properties override their respective defaults.
+An exception constrains structurally enclosing declarations only. Its scope is the selected paths, including descendants when `recursive` is true. It does not constrain independent rules or a declaration on the same rule.
 
-If recursive is omitted or false, the declaration applies only to paths matched by its selectors.
-
-## Permissions
-
-Permissions use symbolic notation:
-
-- r: read
-- w: write
-- x: execute
-
-Three comma-separated parts specify user, group, and other permissions:
-
-```
-"rw,r,r"
-```
-
-Missing parts are treated as empty.
-
-Permissions are converted into three-digit octal modes for chmod.
-
-### Directory normalization
-
-For directories, read permission automatically implies execute permission.
-
-Examples:
-
-- "r": files 400, directories 500
-- "rw": files 600, directories 700
-- "rw,r,r": files 644, directories 755
-- "rwx,r-x,r-x": files 755, directories 755
-
-Explicit execute permission is preserved for both files and directories.
-
-## Recursive rules
-
-```
-{ "recursive": true }
-```
-
-Applies the declaration to every existing path selected and its descendants.
-
-Recursive operations use POSIX find. Symbolic links are excluded from recursive ownership and permission changes and are not traversed.
-
-File and directory permissions are applied separately using find predicates. Matching paths are processed using batched command execution.
-
-Recursive traversal is performed by find rather than generated shell functions.
-
-## Nested rules
-
-Rules may contain nested rules:
-
-```
+```json
 [
-  "/a",
-  { "recursive": true },
-  ["b", { "permissions": "r" }]
-]
-```
-
-This compiles to two independent operations:
-
-- /a: recursive rule
-- /a/b: non-recursive permission rule
-
-Nested rules inherit and extend the parent selector, but do not inherit its declaration properties.
-
-A nested rule may override the parent's recursive effects on matching paths because operations execute in declaration order.
-
-## Example
-
-```
-[
-  "/root",
-  {
-    "owner": "root",
-    "group": "root",
-    "recursive": true,
-    "file_permissions": "rw",
-    "directory_permissions": "rwx"
-  },
-  [
-    "exe/*",
-    { "permissions": "rwx" }
-  ]
-],
-[
-  "/srv/http",
+  "/home/nonroot",
   {
     "owner": "nonroot",
-    "group": "http",
+    "group": "nonroot",
+    "file_permissions": "rw",
+    "directory_permissions": "rwx",
     "recursive": true
-  }
+  },
+  [
+    "personal/projects",
+    {
+      "exception": { "file_permissions": "x,," },
+      "recursive": true
+    }
+  ],
+  [
+    "independent",
+    {
+      "exception": true,
+      "recursive": true
+    }
+  ]
 ]
 ```
 
-This applies recursive root ownership and permissions to /root, then grants executable permissions to paths matched by /root/exe/*.
+An exception object uses the same property names as a declaration. Set `owner` or `group` to `true` to preserve the corresponding ownership property. Permission strings are masks of bits to preserve, with the same default and override relationships as ordinary declarations. Directory normalization does not apply to masks.
 
-It also recursively assigns user nonroot and group http to /srv/http without changing permissions.
+In the example, files under `personal/projects` retain their existing owner execute bit; all other ordinary permission bits are assigned by the enclosing declaration. The enclosing declaration does not assign ownership or permissions under `independent`.
+
+Multiple applicable exception masks combine by union. An exception of `true` preserves every declared property. An absent or false exception has no effect. `--no-exceptions` removes exception effects at compile time, leaving ordinary declarations intact.
+
+Complete exceptions suppress mutations, not traversal. Exceptions apply to lexical pathnames, not aliases of filesystem objects. The compiler does not discover or execute project-local scripts.
+
+Mode assignments use numeric `chmod` when no permission bits are excepted. Partial masks use symbolic `chmod` to preserve specified `rwx` bits while assigning the others. Partial assignments also explicitly clear setuid, setgid, and sticky bits; a full permission mask omits the mode assignment entirely. Ownership changes can have additional effects defined by the operating system.
 
 ## Output
 
-The generated script:
+The generated script uses POSIX shell functions, `find`, `chmod`, and `chown`. Recursive operations use batched command execution. A shared component matcher and batch worker are emitted only when recursive selectors or applicable exceptions require them. Paths are passed as arguments rather than newline-delimited data. There is no Bash, GNU `find`, or Node.js runtime dependency in the generated script.
 
-- uses POSIX shell with error termination enabled
-- expands selectors using shell globbing
-- applies ownership using chown
-- applies permissions using chmod
-- uses find for recursive operations
-- batches recursive operations where possible
-- omits operations for unspecified properties
-- does not generate shell helper functions
-
-The generated script requires a POSIX shell and the standard system utilities used by its rules. Recursive rules require POSIX find.
-
-## Properties
-
-- Declarative input
-- Deterministic output
-- Direct compilation without an intermediate normalized rule representation
-- No runtime dependency on Node.js
-- No JavaScript dependencies in generated scripts
-- Independent execution of generated scripts
-
-The generated script can be stored, reviewed, and executed independently.
+Permission sheets are trusted compiler input; this is not a mechanism for enforcing policy against untrusted concurrent filesystem changes.
