@@ -16,7 +16,18 @@ To compile a reset script that disregards exceptions:
 cat sheets/* | permission-sheet --no-exceptions > reset-permissions
 ```
 
-The compiler reads standard input and writes standard output. Input is interpreted as the contents of an implicit JSON array. Separate top-level rules with commas, including across concatenated input files.
+The compiler reads permission sheet data from standard input and writes a shell script to standard output. Each sheet is a complete JSON array of rules. For example:
+
+```json
+[
+  ["/home/nonroot", { "file_permissions": "rw", "recursive": true }],
+  ["/home/nonroot/**/exe", { "file_permissions": "rwx", "recursive": true }]
+]
+```
+
+Standard input may contain zero or more complete sheets concatenated directly, with or without whitespace between them. Each sheet is a valid standalone JSON document; concatenated input is a sequence of JSON documents. The compiler identifies complete sheet arrays using bracket counting, skipping JSON strings, and parses each sheet using the standard JSON parser. Rules are processed in input order. Empty sheets (`[]`) contribute no rules.
+
+The input contract requires complete JSON arrays of rules. The previous implicit-array fragment format is no longer supported.
 
 ## Rules
 
@@ -34,8 +45,10 @@ A complete `**` path component matches zero or more path components. The generat
 
 ```json
 [
-  "/home/nonroot/**/exe/*",
-  { "file_permissions": "rwx" }
+  [
+    "/home/nonroot/**/exe/*",
+    { "file_permissions": "rwx" }
+  ]
 ]
 ```
 
@@ -65,27 +78,29 @@ An exception constrains structurally enclosing declarations only. Its scope is t
 
 ```json
 [
-  "/home/nonroot",
-  {
-    "owner": "nonroot",
-    "group": "nonroot",
-    "file_permissions": "rw",
-    "directory_permissions": "rwx",
-    "recursive": true
-  },
   [
-    "personal/projects",
+    "/home/nonroot",
     {
-      "exception": { "file_permissions": "x,," },
+      "owner": "nonroot",
+      "group": "nonroot",
+      "file_permissions": "rw",
+      "directory_permissions": "rwx",
       "recursive": true
-    }
-  ],
-  [
-    "independent",
-    {
-      "exception": true,
-      "recursive": true
-    }
+    },
+    [
+      "personal/projects",
+      {
+        "exception": { "file_permissions": "x,," },
+        "recursive": true
+      }
+    ],
+    [
+      "independent",
+      {
+        "exception": true,
+        "recursive": true
+      }
+    ]
   ]
 ]
 ```

@@ -232,8 +232,27 @@ const apply = `apply() {
   done
 }`;
 
+function* read_rules(input) {
+  let depth = 0, start = 0;
+  for (let i = 0; i < input.length; i++) {
+    switch (input[i]) {
+      case '"':
+        while (++i < input.length && input[i] !== '"') {
+          if (input[i] === "\\") i++;
+        }
+        break;
+      case "[":
+        if (depth++ === 0) start = i;
+        break;
+      case "]":
+        if (--depth === 0) yield* JSON.parse(input.slice(start, i + 1));
+        break;
+    }
+  }
+}
+
 const calls = [];
-for (const rule of JSON.parse("[\n" + require("node:fs").readFileSync(0, "utf8") + "\n]")) {
+for (const rule of read_rules(require("node:fs").readFileSync(0, "utf8"))) {
   emit_rule_tree(calls, rule);
 }
 const lines = ["#!/bin/sh", "set -e", ""];
